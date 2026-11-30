@@ -37,7 +37,7 @@
  * <mqtt_prefix>/cmd/start_manual with the mqtt.publish service. No external libraries.
  */
 
-const CARD_VERSION = "0.26.1";
+const CARD_VERSION = "0.26.2";
 const STOP_CONFIRM_MS = 3000;
 const LAMP_CONFIRM_MS = 15000;
 const NO_END = "Until you stop";

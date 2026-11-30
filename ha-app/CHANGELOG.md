@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.26.2
+
+- Fix: after a short Wi-Fi fault the oven could stay offline for hours.
+  The oven closes the connection, waits for the server to end it, and only
+  then connects again. On bad Wi-Fi the end was lost, and the server soon
+  stopped sending it. The server now keeps the connection up to 15 minutes
+  for each step, until the oven has everything and has closed its side too.
+  On Linux 6.15 and newer it sends lost data again every 3 seconds at the
+  latest.
+
 ## 0.26.1
 
 - The card's editor setup (the steps, temperatures, steam, timers and
