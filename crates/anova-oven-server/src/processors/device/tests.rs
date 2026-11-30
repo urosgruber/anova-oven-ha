@@ -20,9 +20,9 @@ use tokio_rustls::rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio_websockets::{ClientBuilder, Config, Message, WebSocketStream};
 
 use super::{
-    command_json, describe_request, device_id_from_jwt, log_short_session, run, time_zone_payload,
-    tls_acceptor, DeviceConfig, SessionTrace, SHORT_SESSION, TRACE_FULL_SESSIONS, TRACE_MAX_CHARS,
-    TRACE_MAX_FRAMES,
+    command_json, describe_request, device_id_from_jwt, linger, log_short_session, run,
+    time_zone_payload, tls_acceptor, DeviceConfig, SessionTrace, SHORT_SESSION,
+    TRACE_FULL_SESSIONS, TRACE_MAX_CHARS, TRACE_MAX_FRAMES,
 };
 use crate::liveness::Liveness;
 use crate::runtime::types::{OvenControl, WsCommand, WsEvent};
@@ -615,4 +615,101 @@ fn short_sessions_are_counted_until_a_long_one() {
     assert_eq!(in_a_row, TRACE_FULL_SESSIONS + 2);
     log_short_session(&trace, t0 + SHORT_SESSION, &mut in_a_row);
     assert_eq!(in_a_row, 0);
+}
+
+/// The oven waits for the end of the TCP connection before it connects
+/// again, so the end must not go out while it still has data to get.
+#[tokio::test(start_paused = true)]
+async fn linger_ends_the_connection_only_once_the_oven_has_everything() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    let (server, mut oven) = tokio::io::duplex(64);
+    let unacked = Arc::new(AtomicBool::new(true));
+    let flag = unacked.clone();
+    let done = tokio::spawn(linger::linger(server, move |_| flag.load(Ordering::SeqCst)));
+
+    let mut buf = [0u8; 8];
+    // Far longer than any TCP retry gap, still no end.
+    let early = tokio::time::timeout(Duration::from_secs(300), oven.read(&mut buf)).await;
+    assert!(early.is_err(), "the connection ended too early");
+
+    unacked.store(false, Ordering::SeqCst);
+    let end = tokio::time::timeout(Duration::from_secs(1), oven.read(&mut buf)).await;
+    assert_eq!(end.expect("no end of the connection").unwrap(), 0);
+
+    // It keeps the socket until the oven closes its side.
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(!done.is_finished());
+    drop(oven);
+    tokio::time::timeout(Duration::from_secs(1), done)
+        .await
+        .expect("linger did not finish")
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn linger_gives_up_on_an_oven_that_is_gone() {
+    let (server, _oven) = tokio::io::duplex(64);
+    let started = tokio::time::Instant::now();
+    linger::linger(server, |_| true).await;
+    assert!(started.elapsed() <= linger::LIMIT * 2 + Duration::from_secs(10));
+}
+
+/// The server's side of the session, with the oven's TCP side still open.
+#[tokio::test]
+async fn oven_sees_the_end_after_its_close_frame() {
+    use tokio::io::AsyncReadExt;
+
+    let mut h = start(Duration::from_secs(60), Duration::from_secs(60)).await;
+    let mut oven = connect_oven(h.addr, DEVICE_ID).await;
+    expect_connected(&mut h.evt_rx, DEVICE_ID).await;
+    oven.send(Message::close(None, "")).await.unwrap();
+    assert!(matches!(
+        next_event(&mut h.evt_rx).await,
+        WsEvent::Disconnected
+    ));
+    let mut tls = oven.into_inner();
+    let mut rest = Vec::new();
+    let end = tokio::time::timeout(WAIT, tls.read_to_end(&mut rest)).await;
+    end.expect("no end of the connection").unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn retry_options_are_set_on_the_oven_socket() {
+    use std::os::fd::AsRawFd;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _oven = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (tcp, _) = listener.accept().await.unwrap();
+    let capped = linger::set_retry_options(&tcp).unwrap();
+    let get = |option| {
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the pointers are valid for `len` bytes during the call.
+        let rc = unsafe {
+            libc::getsockopt(
+                tcp.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                option,
+                (&raw mut value).cast(),
+                &mut len,
+            )
+        };
+        (rc == 0).then_some(value)
+    };
+    assert_eq!(
+        get(libc::TCP_USER_TIMEOUT),
+        Some(linger::LIMIT.as_millis() as i32)
+    );
+    // Kernels before 6.15 don't have it.
+    if capped {
+        assert_eq!(
+            get(linger::TCP_RTO_MAX_MS),
+            Some(linger::RETRY_GAP.as_millis() as i32)
+        );
+    }
 }

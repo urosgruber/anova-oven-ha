@@ -562,7 +562,13 @@ async fn end_session(
     info!(device_id = %session.device_id, peer = %session.peer, "[device] oven disconnected");
     log_short_session(&session.trace, Instant::now(), short_in_a_row);
     let mut ws = session.ws;
-    let _ = tokio::time::timeout(Duration::from_secs(1), ws.close()).await;
+    // Not `ws.close()`: it ends the TCP connection at once, see [`linger`].
+    // The send fails when the oven closed first; its close is answered.
+    let close = ws.send(Message::close(None, ""));
+    let _ = tokio::time::timeout(Duration::from_secs(1), close).await;
+    tokio::spawn(linger::linger(ws.into_inner(), |tls| {
+        linger::unacked(tls.get_ref().0)
+    }));
     liveness.set_connected(false);
     // Here the oven *is* the link: say so, so a panel blames the oven.
     liveness.set_oven_online(false, None);
@@ -746,6 +752,10 @@ async fn handshake(
     peer: SocketAddr,
 ) -> Result<Session, Box<dyn std::error::Error + Send + Sync>> {
     let mut trace = SessionTrace::new(Instant::now());
+    match linger::set_retry_options(&tcp) {
+        Ok(capped) => debug!(capped, "[device] TCP retry options"),
+        Err(e) => warn!(error = %e, "[device] could not set the TCP retry options"),
+    }
     let tls = acceptor.accept(tcp).await?;
     let (request, ws) = ServerBuilder::new().accept(tls).await?;
     let device_id = request
@@ -794,5 +804,6 @@ fn log_raw_state(mode: &str, raw: &str) {
     debug!(mode = %mode, raw = %raw, "[device] raw state");
 }
 
+mod linger;
 #[cfg(test)]
 mod tests;

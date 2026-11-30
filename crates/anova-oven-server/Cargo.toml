@@ -40,7 +40,12 @@
   # Home Assistant over MQTT. Plain `mqtt://` only for now, so no second TLS
   # stack comes in with it.
   rumqttc = { version = "0.25", default-features = false }
+  # TCP options for the oven connection on bad Wi-Fi.
+  libc = "0.2"
   metrics = "0.24"
   # No default features: we render via our own axum route (`/metrics`), so
   # the bundled hyper listener and push-gateway client are not needed.
   metrics-exporter-prometheus = { version = "0.18", default-features = false }
+
+[dev-dependencies]
+  tokio = { version = "1", features = ["test-util"] }

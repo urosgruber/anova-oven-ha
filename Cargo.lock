@@ -54,6 +54,7 @@ dependencies = [
  "futures-util",
  "http",
  "jiff",
+ "libc",
  "metrics",
  "metrics-exporter-prometheus",
  "rcgen",
