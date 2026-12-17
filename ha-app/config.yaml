@@ -2,7 +2,7 @@
 # The oven connects on 4443. A UniFi destination-NAT rule sends the oven's
 # port 443 here, because Home Assistant itself owns 443 on this host.
 name: Anova Oven
-version: "0.26.3"
+version: "0.27.0"
 slug: anova_oven
 description: Local control for the Anova Precision Oven v1, with no Anova cloud
 url: https://github.com/urosgruber/anova-oven-ha
@@ -41,6 +41,7 @@ options:
   power_switch: ""
   power_sensor: ""
   power_cut_minutes: 60
+  loop_power_cycle: true
   log_level: info
 schema:
   mqtt: bool
@@ -49,4 +50,5 @@ schema:
   power_switch: str?
   power_sensor: str?
   power_cut_minutes: int(0,1440)
+  loop_power_cycle: bool
   log_level: list(info|debug)

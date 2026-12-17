@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.27.0
+
+- New: the App ends the oven's pairing PIN loop by itself. After 5 short
+  connections in a row, with the oven idle, it turns the plug off for 10
+  seconds and on again, and tells everyone. At most once an hour. Needs
+  `power_switch`. Turn it off with the new option `loop_power_cycle`.
+- In the loop of 2026-12-17 the oven answered the health check of 0.26.3
+  and still closed each connection. So the health check does not end the
+  loop. It stays, because it does no harm.
+
 ## 0.26.3
 
 - The server sends its first health check to the oven right after the

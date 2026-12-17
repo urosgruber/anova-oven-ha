@@ -50,6 +50,9 @@ python3 /register_card.py || bashio::log.warning "Could not install the dashboar
 export ANOVA_POWER_SWITCH="$(bashio::config 'power_switch' '')"
 export ANOVA_POWER_SENSOR="$(bashio::config 'power_sensor' '')"
 export ANOVA_POWER_CUT_MINUTES="$(bashio::config 'power_cut_minutes' '60')"
+# Power cycle through the same plug when the oven is stuck in its pairing
+# PIN loop (notify.py LoopCure).
+export ANOVA_LOOP_POWER_CYCLE="$(bashio::config 'loop_power_cycle' 'true')"
 
 # Send the oven's events to phones. It runs beside the server; if it ends,
 # it starts again after 15 s.

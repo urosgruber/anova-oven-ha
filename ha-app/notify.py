@@ -243,7 +243,7 @@ QUIET = {"cook_started", "command_failed"}
 STOPS = {"auto_stop", "safety_limit"}
 
 
-def handle(hass, msg, guard=None):
+def handle(hass, msg, guard=None, cure=None):
     """Notify for one websocket message; return the services it went to."""
     if msg.get("type") != "event":
         return []
@@ -254,6 +254,10 @@ def handle(hass, msg, guard=None):
         return []
     trigger = (msg.get("event") or {}).get("variables", {}).get("trigger") or {}
     old, new = trigger.get("from_state"), trigger.get("to_state")
+    if trigger.get("entity_id") == CONNECTED:
+        if cure:
+            cure.on_connected(hass, new)
+        return []
     # A new event changes the state (its time). Skip the entity becoming
     # available or unavailable.
     if not old or not new or new.get("state") in ("unavailable", "unknown") \
@@ -458,6 +462,157 @@ class Guard:
             log(f"power -> {service}: {'sent' if reply.get('success') else reply}")
 
 
+# --- Pairing PIN loop: power cycle ------------------------------------------
+
+# A connection that ends sooner than this is short. In the pairing PIN loop
+# the oven closes each one after 5-8 s; a normal one lasts about 90 min.
+SHORT_SESSION = 30
+# This many short connections in a row are the loop (about 90 s).
+LOOP_SESSIONS = 5
+# At most one power cycle in this time, so it can never repeat in a loop.
+LOOP_GAP = 3600
+# How long the plug stays off.
+CYCLE_OFF = 10
+LOOP_TAG = "anova-oven-loop"
+
+
+class LoopCure:
+    """Power-cycles the oven when it is stuck in the pairing PIN loop.
+
+    In the loop the oven connects, sends its state, closes the connection
+    after 5-8 s and connects again, and its display shows a new Wi-Fi PIN.
+    Only a restart ends it, and only an early one: after about 45 min the
+    oven leaves Wi-Fi and needs a new Wi-Fi setup.
+
+    After LOOP_SESSIONS short connections in a row, the App turns the plug
+    off for CYCLE_OFF seconds, then on again, and tells everyone. Only when
+    the oven is idle: not cooking, mode idle, and (with a power sensor) at
+    most IDLE_W. At most once in LOOP_GAP.
+
+    A marker file is written before the plug goes off. If the App stops
+    before it turns the plug on again, the next start turns it on.
+    """
+
+    def __init__(self, switch, sensor=None, now=time.time, sleep=time.sleep,
+                 marker="/data/power_cycle_pending"):
+        self.switch = switch
+        self.sensor = sensor
+        self.now = now
+        self.sleep = sleep
+        self.marker = marker
+        self.on_since = None
+        self.mode = None
+        self.short = 0
+        self.last_cycle = None
+
+    @classmethod
+    def from_env(cls, env=os.environ):
+        """The cure from run.sh's variables, or None (no plug, or switched off)."""
+        if (env.get("ANOVA_LOOP_POWER_CYCLE") or "true").strip().lower() != "true":
+            return None
+        switch = (env.get("ANOVA_POWER_SWITCH") or "").strip()
+        if not switch.startswith("switch."):
+            return None
+        sensor = (env.get("ANOVA_POWER_SENSOR") or "").strip()
+        sensor = sensor if sensor.startswith("sensor.") else None
+        data = (env.get("ANOVA_DATA_DIR") or "/data").rstrip("/")
+        return cls(switch, sensor, marker=f"{data}/power_cycle_pending")
+
+    def on_connected(self, hass, new):
+        """A new state of the Connected sensor."""
+        new = new or {}
+        if new.get("state") == "on":
+            if self.on_since is None:
+                self.on_since = self.now()
+            self.mode = (new.get("attributes") or {}).get("mode") or self.mode
+            return
+        if self.on_since is None:
+            return
+        lasted = self.now() - self.on_since
+        self.on_since = None
+        if lasted >= SHORT_SESSION:
+            self.short = 0
+            return
+        self.short += 1
+        log(f"short oven connection ({lasted:.0f} s), {self.short} in a row")
+        if self.short >= LOOP_SESSIONS:
+            self._cycle(hass)
+
+    def _cycle(self, hass):
+        if self.last_cycle is not None and self.now() - self.last_cycle < LOOP_GAP:
+            log("pairing loop: no power cycle, one ran within the last hour")
+            self.short = 0
+            return
+        states = {s["entity_id"]: s for s in hass.call({"type": "get_states"}).get("result") or []}
+        state = lambda e: (states.get(e) or {}).get("state")
+        try:
+            watts = float(state(self.sensor)) if self.sensor else None
+        except (TypeError, ValueError):
+            watts = None
+        why = None
+        if state(COOKING) == "on" or self.mode not in (None, "idle"):
+            why = "the oven is not idle"
+        elif watts is not None and watts > IDLE_W:
+            why = f"the plug reads {watts:.0f} W"
+        elif state(self.switch) != "on":
+            why = "the plug is not on"
+        if why:
+            log(f"pairing loop: no power cycle, {why}")
+            return
+        count = self.short
+        self.last_cycle = self.now()
+        self.short = 0
+        self._mark(True)
+        reply = hass.call({"type": "call_service", "domain": "switch", "service": "turn_off",
+                           "service_data": {"entity_id": self.switch}})
+        if not reply.get("success"):
+            self._mark(False)
+            log(f"pairing loop: power cycle failed: {reply}")
+            return
+        log(f"pairing loop ({count} short connections): plug off for {CYCLE_OFF} s")
+        self.sleep(CYCLE_OFF)
+        if self._turn_on(hass):
+            self._notify(hass, f"The oven was stuck in its Wi-Fi pairing loop ({count} short "
+                               f"connections). The App turned its power off for {CYCLE_OFF} s. "
+                               "It should be back online within a minute.")
+
+    def recover(self, hass):
+        """At start: turn the plug on if a power cycle did not finish."""
+        if os.path.exists(self.marker):
+            log("a power cycle did not finish; turning the plug on")
+            self._turn_on(hass)
+
+    def _turn_on(self, hass):
+        reply = hass.call({"type": "call_service", "domain": "switch", "service": "turn_on",
+                           "service_data": {"entity_id": self.switch}})
+        if reply.get("success"):
+            self._mark(False)
+            return True
+        log(f"pairing loop: could not turn the plug on: {reply}")
+        self._notify(hass, "The App turned the oven's power off to end its Wi-Fi pairing "
+                           "loop, but could not turn it on again. Turn it on from the card.")
+        return False
+
+    def _mark(self, pending):
+        try:
+            if pending:
+                with open(self.marker, "w") as f:
+                    f.write(str(self.now()))
+            elif os.path.exists(self.marker):
+                os.remove(self.marker)
+        except OSError as e:
+            log(f"power cycle marker: {e}")
+
+    def _notify(self, hass, text):
+        for service in targets(hass, None):
+            reply = hass.call({
+                "type": "call_service", "domain": "notify", "service": service,
+                "service_data": {"title": "Oven Wi-Fi", "message": text,
+                                 "data": {"group": "anova-oven", "tag": LOOP_TAG}},
+            })
+            log(f"loop -> {service}: {'sent' if reply.get('success') else reply}")
+
+
 def person_name(hass, user_id):
     """The person's name for an HA user, for the other phones to read."""
     if user_id:
@@ -474,6 +629,7 @@ def main():
         "trigger": {"platform": "state", "entity_id": EVENT_ENTITY},
     })
     guard = Guard.from_env()
+    cure = LoopCure.from_env()
     # A quiet socket wakes the loop up: for the alarm check (TICK) and for
     # the ping that finds a dead connection (IDLE_TIMEOUT).
     hass.ws.settimeout(TICK if guard else IDLE_TIMEOUT)
@@ -481,11 +637,19 @@ def main():
         hass.call({"type": "subscribe_events", "event_type": ACTION_EVENT})
         log(f"emergency power cut on {guard.switch}, after {guard.cut_secs // 60} min "
             f"with no answer (0: never by itself)")
+    if cure:
+        cure.recover(hass)
+        hass.call({
+            "type": "subscribe_trigger",
+            "trigger": {"platform": "state", "entity_id": CONNECTED},
+        })
+        log(f"pairing loop: power cycle on {cure.switch} after {LOOP_SESSIONS} short "
+            f"connections in a row")
     log("watching the oven's events")
     while True:
         msg = hass.receive()
         if msg:
-            handle(hass, msg, guard)
+            handle(hass, msg, guard, cure)
         if guard:
             guard.tick(hass)
 

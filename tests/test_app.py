@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -295,8 +296,8 @@ class GuardHass(FakeHass):
             return {"success": True, "result": self.states + extra}
         if payload["type"] == "call_service":
             self.calls.append(payload)
-            if payload["domain"] == "switch" and payload["service"] == "turn_off":
-                self.values[payload["service_data"]["entity_id"]] = "off"
+            if payload["domain"] == "switch" and payload["service"] in ("turn_off", "turn_on"):
+                self.values[payload["service_data"]["entity_id"]] = payload["service"][5:]
             return {"success": True}
         return super().call(payload)
 
@@ -444,6 +445,109 @@ class NotifyGuard(unittest.TestCase):
             self.assertEqual(g.cut_secs if g else None, expected, env)
         g = notify.Guard.from_env({"ANOVA_POWER_SWITCH": "switch.p", "ANOVA_POWER_SENSOR": "switch.x"})
         self.assertIsNone(g.sensor)
+
+
+def connected(state, mode="idle"):
+    """A state trigger of the Connected sensor."""
+    return {"type": "event", "event": {"variables": {"trigger": {
+        "entity_id": notify.CONNECTED,
+        "from_state": {"state": "off" if state == "on" else "on"},
+        "to_state": {"state": state, "attributes": {"mode": mode}},
+    }}}}
+
+
+class NotifyLoopCure(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.marker = os.path.join(self.dir, "power_cycle_pending")
+        self.slept = []
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def cure(self, clock):
+        return notify.LoopCure("switch.oven_plug", "sensor.oven_plug_power", now=clock,
+                               sleep=self.slept.append, marker=self.marker)
+
+    def loop(self, hass, clock, cure, sessions, lasted=7, gap=11, mode="idle"):
+        for _ in range(sessions):
+            notify.handle(hass, connected("on", mode), None, cure)
+            clock.t += lasted
+            notify.handle(hass, connected("off"), None, cure)
+            clock.t += gap
+
+    def switch_calls(self, hass):
+        return [c["service"] for c in hass.cuts()]
+
+    def test_five_short_connections_cycle_the_plug_once(self):
+        hass, clock = GuardHass(connected="off", cooking="off", watts="1"), Clock()
+        cure = self.cure(clock)
+        self.loop(hass, clock, cure, notify.LOOP_SESSIONS - 1)
+        self.assertEqual(hass.cuts(), [])
+        self.loop(hass, clock, cure, 1)
+        self.assertEqual(self.switch_calls(hass), ["turn_off", "turn_on"])
+        self.assertEqual(self.slept, [notify.CYCLE_OFF])
+        self.assertIn("pairing loop", hass.notes()[-1])
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_at_most_one_cycle_an_hour(self):
+        hass, clock = GuardHass(connected="off", cooking="off", watts="1"), Clock()
+        cure = self.cure(clock)
+        self.loop(hass, clock, cure, 2 * notify.LOOP_SESSIONS)
+        self.assertEqual(self.switch_calls(hass), ["turn_off", "turn_on"])
+        clock.t += notify.LOOP_GAP
+        self.loop(hass, clock, cure, notify.LOOP_SESSIONS)
+        self.assertEqual(self.switch_calls(hass), ["turn_off", "turn_on"] * 2)
+
+    def test_a_long_connection_resets_the_count(self):
+        hass, clock = GuardHass(connected="off", cooking="off", watts="1"), Clock()
+        cure = self.cure(clock)
+        self.loop(hass, clock, cure, notify.LOOP_SESSIONS - 1)
+        self.loop(hass, clock, cure, 1, lasted=notify.SHORT_SESSION)
+        self.loop(hass, clock, cure, notify.LOOP_SESSIONS - 1)
+        self.assertEqual(hass.cuts(), [])
+
+    def test_attribute_updates_do_not_count(self):
+        hass, clock = GuardHass(connected="off", cooking="off", watts="1"), Clock()
+        cure = self.cure(clock)
+        notify.handle(hass, connected("on"), None, cure)
+        for _ in range(10):
+            clock.t += 5
+            notify.handle(hass, connected("on"), None, cure)
+        notify.handle(hass, connected("off"), None, cure)
+        self.assertEqual(cure.short, 0, "a connection of 55 s is not short")
+
+    def test_never_while_the_oven_cooks_or_heats(self):
+        for kwargs, mode in [(dict(cooking="on", watts="1"), "idle"),
+                             (dict(cooking="off", watts="1"), "cook"),
+                             (dict(cooking="off", watts="1500"), "idle")]:
+            hass, clock = GuardHass(connected="off", **kwargs), Clock()
+            cure = self.cure(clock)
+            self.loop(hass, clock, cure, notify.LOOP_SESSIONS, mode=mode)
+            self.assertEqual(hass.cuts(), [], (kwargs, mode))
+
+    def test_a_stopped_cycle_turns_the_plug_on_at_the_next_start(self):
+        hass, clock = GuardHass(connected="off", cooking="off", watts="1", plug="off"), Clock()
+        with open(self.marker, "w") as f:
+            f.write("1")
+        self.cure(clock).recover(hass)
+        self.assertEqual(self.switch_calls(hass), ["turn_on"])
+        self.assertFalse(os.path.exists(self.marker))
+        self.cure(clock).recover(hass)
+        self.assertEqual(self.switch_calls(hass), ["turn_on"], "no marker, no call")
+
+    def test_connected_triggers_never_notify_as_events(self):
+        hass = GuardHass()
+        self.assertEqual(notify.handle(hass, connected("off"), None, None), [])
+        self.assertEqual(hass.calls, [])
+
+    def test_settings_from_run_sh(self):
+        plug = {"ANOVA_POWER_SWITCH": "switch.oven_plug", "ANOVA_DATA_DIR": "/tmp/x/"}
+        self.assertIsNotNone(notify.LoopCure.from_env(plug))
+        self.assertEqual(notify.LoopCure.from_env(plug).marker, "/tmp/x/power_cycle_pending")
+        self.assertIsNone(notify.LoopCure.from_env({**plug, "ANOVA_LOOP_POWER_CYCLE": "false"}))
+        self.assertIsNone(notify.LoopCure.from_env({}))
+        self.assertIsNone(notify.LoopCure.from_env({"ANOVA_POWER_SWITCH": "light.oven"}))
 
 
 # --- register_card.py --------------------------------------------------------
