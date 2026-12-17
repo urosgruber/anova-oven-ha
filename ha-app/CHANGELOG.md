@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.26.3
+
+- The server sends its first health check to the oven right after the
+  oven connects. Before, the first one came 10 seconds later. In the
+  pairing PIN loop the oven closes each connection after 5-8 seconds, so
+  it never got one.
+- When a connection ends, the app log now shows the last 20 messages
+  between the oven and the server (`last session frame`). They show what
+  the oven sent just before it closed the connection.
+
 ## 0.26.2
 
 - Fix: after a short Wi-Fi fault the oven could stay offline for hours.
