@@ -22,7 +22,7 @@ use tokio_websockets::{ClientBuilder, Config, Message, WebSocketStream};
 use super::{
     command_json, describe_request, device_id_from_jwt, linger, log_short_session, run,
     time_zone_payload, tls_acceptor, DeviceConfig, SessionTrace, SHORT_SESSION,
-    TRACE_FULL_SESSIONS, TRACE_MAX_CHARS, TRACE_MAX_FRAMES,
+    TRACE_FULL_SESSIONS, TRACE_MAX_CHARS, TRACE_MAX_FRAMES, TRACE_TAIL_FRAMES,
 };
 use crate::liveness::Liveness;
 use crate::runtime::types::{OvenControl, WsCommand, WsEvent};
@@ -273,6 +273,23 @@ async fn sends_healthchecks() {
     let hc = next_command(&mut oven, false).await;
     assert_eq!(hc["type"], "CMD_APO_HEALTHCHECK");
     assert!(hc.get("payload").is_none());
+}
+
+/// The first healthcheck goes out right after the report rate, not one
+/// interval later: the oven may close a session within 5-8 s.
+#[tokio::test]
+async fn first_healthcheck_goes_out_at_once() {
+    let mut h = start(Duration::from_secs(60), Duration::from_secs(60)).await;
+    let mut oven = connect_oven(h.addr, DEVICE_ID).await;
+    expect_connected(&mut h.evt_rx, DEVICE_ID).await;
+    assert_eq!(
+        next_command(&mut oven, false).await["type"],
+        "CMD_APO_SET_REPORT_STATE_RATE"
+    );
+    assert_eq!(
+        next_command(&mut oven, false).await["type"],
+        "CMD_APO_HEALTHCHECK"
+    );
 }
 
 #[tokio::test]
@@ -563,6 +580,21 @@ fn trace_is_dropped_once_the_session_is_not_short() {
     trace.record(t0 + SHORT_SESSION, "in", "state");
     assert!(trace.frames.is_empty());
     assert!(trace.report(t0 + SHORT_SESSION).is_none());
+}
+
+#[test]
+fn trace_keeps_the_last_frames_of_a_long_session() {
+    let t0 = tokio::time::Instant::now();
+    let mut trace = SessionTrace::new(t0);
+    let late = t0 + SHORT_SESSION + Duration::from_secs(60);
+    for i in 0..TRACE_TAIL_FRAMES + 3 {
+        trace.record(late, "in", &format!("state {i}"));
+    }
+    trace.record_frame(late, &Message::ping("x"));
+    assert!(trace.report(late).is_none());
+    assert_eq!(trace.tail.len(), TRACE_TAIL_FRAMES);
+    assert_eq!(trace.tail[0], "+90.000s in state 4");
+    assert_eq!(trace.tail.back().unwrap(), "+90.000s in ping");
 }
 
 #[test]

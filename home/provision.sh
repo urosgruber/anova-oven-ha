@@ -20,12 +20,15 @@ IFACE=${IFACE:-en0}
 OVEN=http://192.168.4.1
 OVEN_SSID="Anova Oven $PIN"
 OVEN_PASS="oven$PIN"
+# Apple's curl: macOS lets it reach the local network. A curl from nix or
+# Homebrew gets no Local Network permission and cannot reach the oven.
+CURL=/usr/bin/curl
 
 read -rsp "Password for '$HOME_SSID': " HOME_PASS
 echo
 
 # The oven reads a JSON string from a form-encoded POST body.
-post() { curl -sS --max-time 10 -X POST -H 'Content-Type: application/x-www-form-urlencoded' --data-binary "$2" "$OVEN/$1"; }
+post() { "$CURL" -sS --max-time 10 -X POST -H 'Content-Type: application/x-www-form-urlencoded' --data-binary "$2" "$OVEN/$1"; }
 
 rejoin_home() {
   echo "Joining '$HOME_SSID' again..."
@@ -36,7 +39,7 @@ trap rejoin_home EXIT
 echo "Joining '$OVEN_SSID'..."
 networksetup -setairportnetwork "$IFACE" "$OVEN_SSID" "$OVEN_PASS"
 for _ in $(seq 1 20); do
-  curl -s --max-time 2 -o /dev/null "$OVEN/" && break
+  "$CURL" -s --max-time 2 -o /dev/null "$OVEN/" && break
   sleep 1
 done
 

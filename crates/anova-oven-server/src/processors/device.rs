@@ -11,6 +11,7 @@
 //! `processedCommandIds`, so an ID showing up in a `state` is a real ack; one
 //! that hasn't within [`DeviceConfig::ack_timeout`] is reported as failed.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -169,14 +170,21 @@ const TRACE_MAX_CHARS: usize = 4096;
 /// each one gets a single line, until a session lasts longer again.
 const TRACE_FULL_SESSIONS: u32 = 5;
 
+/// The last frames of every session, in both directions. They are logged
+/// when a session that is not short ends, so the log shows what the oven
+/// sent just before it closed the connection.
+const TRACE_TAIL_FRAMES: usize = 20;
+
 /// The upgrade request and the frames of a session's first
 /// [`SHORT_SESSION`], in both directions. They are logged only when the
-/// session ends within that time; after it, they are freed.
+/// session ends within that time; after it, they are freed. Separately, the
+/// last [`TRACE_TAIL_FRAMES`] frames of the whole session are kept.
 #[derive(Debug)]
 struct SessionTrace {
     started: Instant,
     frames: Vec<String>,
     skipped: usize,
+    tail: VecDeque<String>,
 }
 
 impl SessionTrace {
@@ -185,13 +193,26 @@ impl SessionTrace {
             started,
             frames: Vec::new(),
             skipped: 0,
+            tail: VecDeque::with_capacity(TRACE_TAIL_FRAMES),
         }
     }
 
-    /// Keep one line, `+<seconds>s <direction> <text>`, while the session
-    /// is young.
+    /// Keep one line, `+<seconds>s <direction> <text>`: in the tail always,
+    /// and in the frames while the session is young.
     fn record(&mut self, now: Instant, direction: &str, text: &str) {
         let at = now.saturating_duration_since(self.started);
+        let chars = text.chars().count();
+        let text = if chars > TRACE_MAX_CHARS {
+            let cut: String = text.chars().take(TRACE_MAX_CHARS).collect();
+            format!("{cut}… ({chars} chars)")
+        } else {
+            text.to_string()
+        };
+        let line = format!("+{:.3}s {direction} {text}", at.as_secs_f64());
+        if self.tail.len() >= TRACE_TAIL_FRAMES {
+            self.tail.pop_front();
+        }
+        self.tail.push_back(line.clone());
         if at >= SHORT_SESSION {
             self.frames = Vec::new();
             return;
@@ -200,15 +221,7 @@ impl SessionTrace {
             self.skipped += 1;
             return;
         }
-        let chars = text.chars().count();
-        let text = if chars > TRACE_MAX_CHARS {
-            let cut: String = text.chars().take(TRACE_MAX_CHARS).collect();
-            format!("{cut}… ({chars} chars)")
-        } else {
-            text.to_string()
-        };
-        self.frames
-            .push(format!("+{:.3}s {direction} {text}", at.as_secs_f64()));
+        self.frames.push(line);
     }
 
     /// Keep a frame from the oven.
@@ -308,7 +321,11 @@ pub async fn run(
                     continue;
                 }
                 last_state_frame = Instant::now();
-                healthcheck.reset();
+                // The first healthcheck goes out at once, not one interval
+                // later. In the pairing PIN loop the oven closes each session
+                // after 5-8 s, so with a 10 s interval it never got one. The
+                // firmware has a "No data received for %d seconds" shutdown.
+                healthcheck.reset_immediately();
                 current = Some(session);
             }
             msg = next_message(&mut current) => {
@@ -578,10 +595,19 @@ async fn end_session(
 
 /// Log a session that ended within [`SHORT_SESSION`], with its frames for
 /// the first [`TRACE_FULL_SESSIONS`] in a row. A longer session resets the
-/// count.
+/// count and logs its last [`TRACE_TAIL_FRAMES`] frames instead.
 fn log_short_session(trace: &SessionTrace, now: Instant, short_in_a_row: &mut u32) {
     let Some((age, frames, skipped)) = trace.report(now) else {
         *short_in_a_row = 0;
+        let secs = format!("{:.1}", now.saturating_duration_since(trace.started).as_secs_f64());
+        warn!(
+            secs,
+            frames = trace.tail.len(),
+            "[device] session ended; its last frames follow"
+        );
+        for frame in &trace.tail {
+            warn!(frame = %frame, "[device] last session frame");
+        }
         return;
     };
     *short_in_a_row += 1;
