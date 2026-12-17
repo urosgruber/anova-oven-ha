@@ -191,6 +191,27 @@ on again from the card when the oven is safe.
 The alarm needs Home Assistant and the App. If Home Assistant is down,
 no alarm comes. A restart of the App forgets a running alarm.
 
+### Power cycle in the pairing PIN loop
+
+Sometimes the oven gets stuck in a loop: it connects, closes the
+connection after 5-8 seconds, connects again, and its display shows a new
+Wi-Fi PIN each time. Only a restart ends it, and only an early one. After
+about 45 minutes the oven leaves Wi-Fi and needs a new Wi-Fi setup.
+
+With a plug set in `power_switch`, the App ends the loop by itself:
+
+- After 5 short connections in a row (about 90 seconds), the App turns the
+  plug off for 10 seconds, then on again. Everyone gets a notification.
+- Only when the oven is idle: not cooking, and, with a power sensor, at
+  most 20 W.
+- At most once an hour. If the loop comes back within the hour, the App
+  does nothing more.
+- If the App stops while the plug is off, it turns the plug on at its next
+  start.
+
+`loop_power_cycle`: `true` (default) turns this on, `false` turns it off.
+The `notify` option must be on.
+
 The card follows Home Assistant's tile card. Under the header (oven state,
 door, light) it always shows the same six rows, so it never changes size:
 
